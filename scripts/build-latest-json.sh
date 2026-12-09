@@ -18,12 +18,17 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # Подписи всех загруженных файлов.
-gh release download "$tag" -R "$repo" --pattern "*.sig" -D "$tmp/sigs"
+mkdir -p "$tmp/sigs"
+if ! gh release download "$tag" -R "$repo" --pattern "*.sig" -D "$tmp/sigs"; then
+	echo "✗ Не удалось скачать подписи релиза $tag" >&2
+	exit 1
+fi
 
-# Имя файла платформы в релизе (по шаблону).
+# Имя файла платформы в релизе (по шаблону). grep без совпадений возвращает 1 —
+# при pipefail это оборвало бы скрипт молча, поэтому пустой результат допустим.
 asset() {
 	gh release view "$tag" -R "$repo" --json assets --jq '.assets[].name' \
-		| grep -E "$1" | head -n1
+		| { grep -E "$1" || true; } | head -n1
 }
 
 # Подпись платформы: содержимое соответствующего .sig (одна строка, base64).

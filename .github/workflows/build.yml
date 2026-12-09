@@ -48,6 +48,43 @@ env:
   PLATFORMS: ${{ inputs.platforms || 'all' }}
 
 jobs:
+  # Черновик релиза создаётся здесь — один раз, до сборок. Раньше черновик создавал
+  # tauri-action в каждом платформенном job: четыре job'а стартовали одновременно,
+  # каждый искал черновик по тегу, не находил и создавал свой. Файлы разъезжались
+  # по двум черновикам, а gh release view видел только один — сборка latest.json
+  # падала, публикация пропускалась. Теперь job'ы получают id черновика и грузят
+  # файлы в него (tauri-action с releaseId не создаёт релиз, а только загружает).
+  draft:
+    if: ${{ !inputs.dry }}
+    needs: [notes]
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.create.outputs.id }}
+    steps:
+      - name: Черновик релиза
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.TAG }}
+          REPO: ${{ github.repository }}
+          BODY: ${{ needs.notes.outputs.body }}
+        run: |
+          set -euo pipefail
+          # Черновик с этим тегом мог остаться от прошлой попытки — берём его,
+          # иначе создаём новый. --paginate --jq применяет фильтр к каждой
+          # странице и печатает id каждого совпадения; берём первое.
+          id=$(gh api "repos/$REPO/releases" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG and .draft) | .id' | head -n1)
+          if [ -z "$id" ]; then
+            id=$(gh api "repos/$REPO/releases" -X POST \
+              -f tag_name="$TAG" -f name="Axiom $TAG" -f body="$BODY" \
+              -F draft=true -F prerelease=false --jq .id)
+            echo "Создан черновик $id"
+          else
+            echo "Найден существующий черновик $id"
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   notes:
     if: ${{ !inputs.dry }}
     runs-on: ubuntu-latest
@@ -106,7 +143,7 @@ jobs:
         run: cargo test --release --lib
 
   build:
-    needs: [checks, notes]
+    needs: [checks, notes, draft]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     strategy:
       fail-fast: false
@@ -208,6 +245,7 @@ jobs:
           owner: Ravva
           repo: Axiom-releases
           releaseCommitish: main
+          releaseId: ${{ needs.draft.outputs.id }}
           tagName: ${{ env.TAG }}
           releaseName: Axiom ${{ env.TAG }}
           releaseBody: ${{ needs.notes.outputs.body }}
@@ -222,7 +260,7 @@ jobs:
   # (glibc 2.35) на МОС 12 не запускается («GLIBC_2.34 not found»), это работает и там,
   # и на новых дистрибутивах.
   linux:
-    needs: [checks, notes]
+    needs: [checks, notes, draft]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && contains(fromJSON('["all","linux"]'), inputs.platforms || 'all') }}
     runs-on: ubuntu-latest
     container: rosalab/rosa2021.1
@@ -299,6 +337,7 @@ jobs:
           owner: Ravva
           repo: Axiom-releases
           releaseCommitish: main
+          releaseId: ${{ needs.draft.outputs.id }}
           tagName: ${{ env.TAG }}
           releaseName: Axiom ${{ env.TAG }}
           releaseBody: ${{ needs.notes.outputs.body }}
