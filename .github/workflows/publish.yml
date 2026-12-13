@@ -1,199 +1,83 @@
-# Публикация релиза без ручных шагов. Вызывается из build.yml после сборки; можно запустить
-# и вручную (Actions → Publish → Run workflow), например повторно после сбоя.
-# Перед публикацией проверяет, что в черновике есть установщики и latest.json для всех платформ
-# с версией из тега и что каждый файл обновления и его подпись загружены. Тогда снимает «черновик»
-# и делает релиз последним (Latest) — с этого момента установленные копии получают обновление.
-# Описание релиза берётся из .github/release-notes/<версия>.md (ветка main Ravva/Axiom) и общего
-# блока install.md — исправленные после тега заметки попадут в релиз при повторном запуске.
-# Затем запускает пересборку сайта (workflow Web в Ravva/Axiom): «История версий» читает релизы при сборке.
-# Исключение: ручной Build с desktop_only. Только точный черновик, проверенный
-# тег исходников, все подписи и все платформы. Без Web, включая повторные запуски.
-# Build только ставит контрольную метку в заголовок черновика. Для публикации —
-# отдельный Publish: desktop_only, тот же тег, SHA, draft_id и receipt из Build.
+# Temporary non-default recovery ref only. No Build, workflow_call, site, or seal mutation.
 name: Publish
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: "Тег релиза, например v0.4.0"
-        type: string
-        required: true
-      desktop_only:
-        type: boolean
-        default: false
-      source_sha:
-        type: string
-      draft_id:
-        type: string
-      seal_draft:
-        type: boolean
-        default: false
   workflow_dispatch:
     inputs:
       tag:
-        description: "Тег релиза, например v0.4.0"
+        description: "Exact sealed Build tag"
         required: true
       desktop_only:
-        description: "Опубликовать проверенный черновик desktop_only как Latest, без Web"
+        description: "Must be explicitly true. No Web deployment."
         type: boolean
         default: false
       source_sha:
-        description: "Только desktop_only: полный проверенный SHA исходников"
+        description: "Sealed Build source SHA"
+        required: true
         type: string
       draft_id:
-        description: "Только desktop_only: номер черновика из Build"
+        description: "Sealed Build draft ID"
+        required: true
         type: string
       receipt:
-        description: "Только desktop_only: контрольная сумма из Build"
+        description: "Read-only: <reviewed ref SHA>:<receipt>. Only for release, prepend PUBLISH-LATEST:"
+        required: true
         type: string
 
-permissions:
-  contents: write
+# Serialize both intents. Never cancel an in-flight publish.
+concurrency:
+  group: desktop-recovery-480493639
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  TAG: ${{ inputs.tag }}
+  DESKTOP_ONLY: ${{ inputs.desktop_only }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  DRAFT_ID: ${{ inputs.draft_id }}
+  RECEIPT: ${{ inputs.receipt }}
 
 jobs:
-  publish:
+  recover:
+    # GitHub hides drafts from tokens without push access. Verification uses
+    # GET only. No account credential is used to inspect or edit the release.
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
     steps:
-      - name: Не допускать смешения режимов
-        if: ${{ (!inputs.desktop_only && (inputs.source_sha || inputs.draft_id || inputs.receipt || inputs.seal_draft)) ||
-                (inputs.desktop_only && !inputs.seal_draft && !inputs.receipt) }}
-        run: exit 1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: recovery
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require exact recovery inputs before reading the private tag
+        run: |
+          set -euo pipefail
+          echo "3dfd7d995dbca3d1014fa7ed4d07fff6ada866f950d315d3e762b4eb5cf6ba42  recovery/scripts/check_desktop.py" | sha256sum --check
+          PYTHONPATH=recovery/scripts python3 -c 'import os, recover_desktop; recover_desktop.intent(os.environ)'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: Ravva/Axiom
-          ref: ${{ inputs.desktop_only && format('refs/tags/{0}', inputs.tag) || 'main' }}
+          ref: refs/tags/v0.8.8
+          path: source
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.github/release-notes/
             /src-tauri/tauri.conf.json
-      - uses: actions/checkout@v5
-        if: inputs.desktop_only
-        with:
-          path: releases-repo
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Проверка всех обновлений без Web
-        if: inputs.desktop_only
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          DRAFT_ID: ${{ inputs.draft_id }}
-          RECEIPT: ${{ inputs.receipt }}
-          SEAL_DRAFT: ${{ inputs.seal_draft }}
+      - name: Prepare reviewed notes and signature verification
+        working-directory: source
         run: |
           set -euo pipefail
-          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
-          [[ "$GITHUB_REPOSITORY" == Ravva/Axiom-releases && "$DRAFT_ID" =~ ^[1-9][0-9]*$ ]]
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$SEAL_DRAFT" == true || "$RECEIPT" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           bash .github/release-notes/compose.sh "$TAG" > notes.md
           sudo apt-get -qq update
           sudo apt-get -qq install -y minisign
-          checked=$(python3 releases-repo/scripts/check_desktop.py)
-          [[ "$checked" =~ ^[0-9a-f]{64}$ ]]
-          if [ "$SEAL_DRAFT" = true ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" \
-              -f name="Axiom $TAG [desktop:$checked]" | jq -e '.draft == true' >/dev/null
-            {
-              echo "### Axiom $TAG — только черновик, не опубликован"
-              echo "17 файлов, 11 маршрутов, 7 подписей проверены. Web не запущен."
-              echo "draft_id: $DRAFT_ID"
-              echo "receipt: $checked"
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          [ "$RECEIPT" = "$checked" ]
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" \
-            -f name="Axiom $TAG" -F draft=false -f make_latest=true --jq .html_url >> "$GITHUB_STEP_SUMMARY"
-      - name: Проверка и публикация
-        if: ${{ !inputs.desktop_only }}
-        shell: bash
+      - name: Recheck the sealed release, use only the job token
+        working-directory: source
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          bash .github/release-notes/compose.sh "$version" > notes.md
-          info=$(gh release view "$TAG" -R "$REPO" --json isDraft,assets,targetCommitish)
-          target=$(jq -er '.targetCommitish | select(type == "string" and length > 0)' <<<"$info")
-          if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Этот релиз подготовлен через desktop_only. Повторите исходный Build."
-            exit 1
-          fi
-          names=$(jq -r '.assets[].name' <<<"$info")
-
-          need() {
-            if ! grep -qE "$1" <<<"$names"; then
-              echo "::error::В релизе $TAG нет файла: $2"
-              missing=1
-            fi
-          }
-          missing=0
-          need "_x64-setup\.exe$" "установщик Windows (.exe)"
-          need "_x64_en-US\.msi$|_x64_.*\.msi$" "установщик Windows (.msi)"
-          need "_aarch64\.dmg$" "macOS Apple Silicon (.dmg)"
-          need "_x64\.dmg$" "macOS Intel (.dmg)"
-          need "\.AppImage$" "Linux (.AppImage)"
-          need "\.deb$" "Linux (.deb)"
-          need "\.rpm$" "Linux (.rpm)"
-          need "^latest\.json$" "latest.json"
-          [ "$missing" = 0 ] || exit 1
-
-          gh release download "$TAG" -R "$REPO" -p latest.json -O latest.json --clobber
-          got=$(jq -r .version latest.json)
-          if [ "$got" != "$version" ]; then
-            echo "::error::latest.json: версия $got, а тег $TAG"
-            exit 1
-          fi
-          for p in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64; do
-            url=$(jq -r --arg p "$p" '.platforms[$p].url // empty' latest.json)
-            sig=$(jq -r --arg p "$p" '.platforms[$p].signature // empty' latest.json)
-            if [ -z "$url" ] || [ -z "$sig" ]; then
-              echo "::error::latest.json: нет обновления или подписи для $p"
-              exit 1
-            fi
-            file=$(basename "$url")
-            if ! grep -qxF "$file" <<<"$names" || ! grep -qxF "$file.sig" <<<"$names"; then
-              echo "::error::Для $p в релизе нет $file или $file.sig"
-              exit 1
-            fi
-          done
-
-          # GitHub иногда отвечает 5xx, хотя изменение уже применено: повторяем —
-          # повторная правка безвредна.
-          retry() {
-            for i in 1 2 3 4 5; do
-              "$@" && return 0
-              echo "::warning::Попытка $i не удалась, повтор через $((i * 15)) с"
-              sleep $((i * 15))
-            done
-            return 1
-          }
-          retry gh release edit "$TAG" -R "$REPO" --notes-file notes.md
-          if [ "$(jq -r .isDraft <<<"$info")" = "true" ]; then
-            retry gh release edit "$TAG" -R "$REPO" --draft=false --latest
-            echo "Релиз $TAG опубликован: https://github.com/$REPO/releases/tag/$TAG"
-          else
-            retry gh release edit "$TAG" -R "$REPO" --latest
-            echo "Релиз $TAG уже опубликован, отмечен как последний"
-          fi
-          {
-            echo "### Axiom $TAG опубликован"
-            echo "https://github.com/$REPO/releases/tag/$TAG"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # Пересборка сайта после публикации: «История версий» читает релизы при сборке.
-  # Вызываем workflow напрямую, а не через gh workflow run: SOURCE_TOKEN не имеет
-  # права Actions в этом репозитории, и запуск через API отклонялся (HTTP 403).
-  site:
-    needs: publish
-    if: ${{ needs.publish.result == 'success' && !inputs.desktop_only && !inputs.source_sha }}
-    uses: ./.github/workflows/web.yml
-    secrets: inherit
+        run: python3 ../recovery/scripts/recover_desktop.py
