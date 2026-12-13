@@ -8,6 +8,8 @@
 # - tag — тег в Ravva/Axiom, откуда берутся исходники; при пуше тега сюда — имя тега;
 # - dry — пробная сборка: установщики в артефактах запуска, релиз не трогается;
 # - platforms — что собрать (досборка одной платформы в тот же релиз);
+# - desktop_only + source_sha — только подписанный черновик всех платформ, без Web.
+#   Не создавать отдельный публичный тег. После проверки использовать Publish.
 # - mac_arm_runner — раннер для Apple Silicon: при «The job was not acquired by Runner»
 #   на macos-latest — macos-15-intel (кросс-компиляция).
 # Когда собраны все платформы, publish.yml проверяет черновик и публикует его (Latest).
@@ -33,6 +35,14 @@ on:
       mac_arm_runner:
         description: "Раннер для macOS Apple Silicon"
         default: macos-latest
+      desktop_only:
+        description: "Только подписанный черновик без Web (новый тег, точный SHA, все платформы)"
+        type: boolean
+        default: false
+      source_sha:
+        description: "Только для desktop_only: полный commit SHA исходников тега"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -68,40 +78,91 @@ jobs:
           TAG: ${{ env.TAG }}
           REPO: ${{ github.repository }}
           BODY: ${{ needs.notes.outputs.body }}
+          DESKTOP_ONLY: ${{ inputs.desktop_only }}
         run: |
           set -euo pipefail
-          # Черновик с этим тегом мог остаться от прошлой попытки — берём его,
-          # иначе создаём новый. --paginate --jq применяет фильтр к каждой
-          # странице и печатает id каждого совпадения; берём первое.
-          id=$(gh api "repos/$REPO/releases" --paginate \
-            --jq '.[] | select(.tag_name == env.TAG and .draft) | .id' | head -n1)
+          target=()
+          if [ "$DESKTOP_ONLY" = true ]; then
+            # Не переиспользуем даже черновик: файлы должны относиться к одной сборке.
+            previous=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+            [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [ "$(printf '%s\n' "$previous" "$TAG" | sort -V | tail -1)" = "$TAG" ]
+            [ "$previous" != "$TAG" ]
+            refs=$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq 'length')
+            [ "$refs" = 0 ]
+            target=(-f "target_commitish=$GITHUB_SHA")
+          fi
+          # Обычный Build тоже не должен подхватывать desktop_only с тем же тегом.
+          id=$(gh api "repos/$REPO/releases" --paginate | jq -sr '
+            [.[][] | select(.tag_name == env.TAG)] |
+            if any(.[]; env.DESKTOP_ONLY == "true" or (.target_commitish | test("^[0-9a-f]{40}$")))
+            then error("Тег уже занят") else first(.[] | select(.draft) | .id) // empty end')
           if [ -z "$id" ]; then
             id=$(gh api "repos/$REPO/releases" -X POST \
+              "${target[@]}" \
               -f tag_name="$TAG" -f name="Axiom $TAG" -f body="$BODY" \
               -F draft=true -F prerelease=false --jq .id)
             echo "Создан черновик $id"
           else
             echo "Найден существующий черновик $id"
           fi
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   notes:
-    if: ${{ !inputs.dry }}
+    if: ${{ !inputs.dry || inputs.desktop_only || inputs.source_sha }}
     runs-on: ubuntu-latest
     outputs:
       body: ${{ steps.notes.outputs.body }}
     steps:
+      - name: Только явный ручной выпуск всех платформ из main
+        if: inputs.desktop_only || inputs.source_sha
+        env:
+          FULL_RELEASE: ${{ inputs.desktop_only && !inputs.dry && inputs.platforms == 'all' }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ARM_RUNNER: ${{ inputs.mac_arm_runner }}
+        run: |
+          set -euo pipefail
+          [[ "$FULL_RELEASE" == true && "$PLATFORMS" == all ]]
+          [[ "$GITHUB_REPOSITORY" == Ravva/Axiom-releases && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$ARM_RUNNER" == macos-latest || "$ARM_RUNNER" == macos-15-intel ]]
       - uses: actions/checkout@v5
         with:
           repository: Ravva/Axiom
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.desktop_only && format('refs/tags/{0}', env.TAG) || env.TAG }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
-          sparse-checkout: .github/release-notes
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/release-notes/
+            /package.json
+            /src-tauri/tauri.conf.json
+            /src-tauri/Cargo.toml
+            /src-tauri/solver-engine/Cargo.toml
+            /src-tauri/Cargo.lock
+      - name: Тег, проверенный коммит и версии совпадают
+        if: inputs.desktop_only
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          version = os.environ["TAG"][1:]
+          values = [json.loads(Path(p).read_text())["version"] for p in ("package.json", "src-tauri/tauri.conf.json")]
+          values += [tomllib.loads(Path(p).read_text())["package"]["version"] for p in ("src-tauri/Cargo.toml", "src-tauri/solver-engine/Cargo.toml")]
+          values += [p["version"] for p in tomllib.loads(Path("src-tauri/Cargo.lock").read_text())["package"] if p["name"] in ("axiom-app", "solver-engine")]
+          if values != [version] * 6:
+              raise SystemExit("Версии исходников не совпадают с тегом")
+          PY
       - name: Список изменений
         id: notes
         run: |
-          bash .github/release-notes/compose.sh "${{ env.TAG }}" > notes.md
+          bash .github/release-notes/compose.sh "$TAG" > notes.md
           {
             echo "body<<AXIOM_NOTES_EOF"
             cat notes.md
@@ -111,13 +172,14 @@ jobs:
   # В пробной сборке проверки не нужны — она только для установщиков.
   checks:
     if: ${{ !inputs.dry }}
+    needs: notes
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
           repository: Ravva/Axiom
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.desktop_only && inputs.source_sha || env.TAG }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
@@ -179,7 +241,7 @@ jobs:
         if: steps.want.outputs.run
         with:
           repository: Ravva/Axiom
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.desktop_only && inputs.source_sha || env.TAG }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
@@ -244,7 +306,8 @@ jobs:
         with:
           owner: Ravva
           repo: Axiom-releases
-          releaseCommitish: main
+          releaseCommitish: ${{ inputs.desktop_only && github.sha || 'main' }}
+          includeUpdaterJson: ${{ !inputs.desktop_only }}
           releaseId: ${{ needs.draft.outputs.id }}
           tagName: ${{ env.TAG }}
           releaseName: Axiom ${{ env.TAG }}
@@ -277,7 +340,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: Ravva/Axiom
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.desktop_only && inputs.source_sha || env.TAG }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
@@ -336,7 +399,8 @@ jobs:
         with:
           owner: Ravva
           repo: Axiom-releases
-          releaseCommitish: main
+          releaseCommitish: ${{ inputs.desktop_only && github.sha || 'main' }}
+          includeUpdaterJson: ${{ !inputs.desktop_only }}
           releaseId: ${{ needs.draft.outputs.id }}
           tagName: ${{ env.TAG }}
           releaseName: Axiom ${{ env.TAG }}
@@ -353,14 +417,17 @@ jobs:
   # в черновике релиза, и сборка падала с «Not Found — get a release asset».
   # Теперь файл собирается здесь, после всех сборок, из подписей загруженных файлов.
   updater:
-    needs: [build, linux]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !inputs.dry }}
+    needs: [build, linux, draft]
+    if: >-
+      ${{ !cancelled() && !inputs.dry && needs.draft.result == 'success' &&
+          !contains(needs.*.result, 'failure') &&
+          (!inputs.desktop_only || (needs.build.result == 'success' && needs.linux.result == 'success')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           repository: Ravva/Axiom
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.desktop_only && inputs.source_sha || env.TAG }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
           sparse-checkout: .github/release-notes
@@ -373,22 +440,35 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          bash releases-repo/scripts/build-latest-json.sh "${{ env.TAG }}"
+          bash releases-repo/scripts/build-latest-json.sh "$TAG"
       - name: Загрузка latest.json
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          DRAFT_ID: ${{ needs.draft.outputs.id }}
+          DESKTOP_ONLY: ${{ inputs.desktop_only }}
         run: |
           set -euo pipefail
-          # Файл, созданный tauri-action при загрузке артефактов, заменяем своим.
-          gh release delete "${{ env.TAG }}" -R "$REPO" --pattern "latest.json" --yes || true
-          gh release upload "${{ env.TAG }}" latest.json -R "$REPO" --clobber
+          if [ "$DESKTOP_ONLY" = true ]; then
+            [[ "$DRAFT_ID" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$REPO/releases/$DRAFT_ID" | jq -e \
+              '.draft and .tag_name == env.TAG and .target_commitish == env.GITHUB_SHA' >/dev/null
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/json' --data-binary @latest.json \
+              "https://uploads.github.com/repos/$REPO/releases/$DRAFT_ID/assets?name=latest.json" >/dev/null
+          else
+            gh release upload "$TAG" latest.json -R "$REPO" --clobber
+          fi
 
   publish:
-    needs: [build, linux, updater]
-    if: ${{ !cancelled() && !inputs.dry && !contains(needs.*.result, 'failure') }}
+    needs: [build, linux, updater, draft]
+    if: ${{ !cancelled() && !inputs.dry && needs.updater.result == 'success' && !contains(needs.*.result, 'failure') }}
     uses: ./.github/workflows/publish.yml
     with:
       # В job с uses: контекст env недоступен — берём значение напрямую.
       tag: ${{ inputs.tag || github.ref_name }}
+      desktop_only: ${{ inputs.desktop_only || false }}
+      source_sha: ${{ inputs.source_sha || '' }}
+      draft_id: ${{ inputs.desktop_only && needs.draft.outputs.id || '' }}
+      seal_draft: ${{ inputs.desktop_only || false }}
     secrets: inherit
