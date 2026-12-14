@@ -51,6 +51,12 @@ on:
 permissions:
   contents: write
 
+# Общая очередь Seal и Publish одного desktop-тега. У Build отдельная группа.
+# Не отменять проверку, если уже началась публикация.
+concurrency:
+  group: publish-${{ inputs.desktop_only && format('desktop-{0}', inputs.tag) || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -96,9 +102,26 @@ jobs:
           sudo apt-get -qq install -y minisign
           checked=$(python3 releases-repo/scripts/check_desktop.py)
           [[ "$checked" =~ ^[0-9a-f]{64}$ ]]
+          # PATCH без tag_name может сбросить имя тега черновика в untagged-*.
+          # Не повторять PATCH при неопределённом ответе: сначала сверить тот же ID.
+          update_desktop() {
+            local name=$1 draft=$2
+            shift 2
+            local repo="repos/$GITHUB_REPOSITORY" tip refs expected actual
+            local fields='[.id,.tag_name,.target_commitish,.draft,.prerelease,.name,(.assets|length)] | @tsv'
+            tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+            refs=$(gh api "$repo/git/matching-refs/tags/$TAG" --jq length)
+            [[ "$tip" == "$GITHUB_SHA" && "$refs" == 0 ]]
+            expected=$(printf '%s\t%s\t%s\t%s\tfalse\t%s\t17' "$DRAFT_ID" "$TAG" "$GITHUB_SHA" "$draft" "$name")
+            actual=$(gh api -X PATCH "$repo/releases/$DRAFT_ID" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$name" \
+              -F draft="$draft" -F prerelease=false "$@" --jq "$fields")
+            [ "$actual" = "$expected" ]
+            actual=$(gh api "$repo/releases/$DRAFT_ID" --jq "$fields")
+            [ "$actual" = "$expected" ]
+          }
           if [ "$SEAL_DRAFT" = true ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" \
-              -f name="Axiom $TAG [desktop:$checked]" | jq -e '.draft == true' >/dev/null
+            update_desktop "Axiom $TAG [desktop:$checked]" true
             {
               echo "### Axiom $TAG — только черновик, не опубликован"
               echo "17 файлов, 11 маршрутов, 7 подписей проверены. Web не запущен."
@@ -108,8 +131,8 @@ jobs:
             exit 0
           fi
           [ "$RECEIPT" = "$checked" ]
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" \
-            -f name="Axiom $TAG" -F draft=false -f make_latest=true --jq .html_url >> "$GITHUB_STEP_SUMMARY"
+          update_desktop "Axiom $TAG" false -f make_latest=true
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
       - name: Проверка и публикация
         if: ${{ !inputs.desktop_only }}
         shell: bash
