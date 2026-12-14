@@ -66,7 +66,7 @@ jobs:
   # файлы в него (tauri-action с releaseId не создаёт релиз, а только загружает).
   draft:
     if: ${{ !inputs.dry }}
-    needs: [notes]
+    needs: [notes, checks]
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.create.outputs.id }}
