@@ -5,9 +5,9 @@
 # и делает релиз последним (Latest) — с этого момента установленные копии получают обновление.
 # Описание релиза берётся из .github/release-notes/<версия>.md (ветка main Ravva/Axiom) и общего
 # блока install.md — исправленные после тега заметки попадут в релиз при повторном запуске.
-# Затем запускает пересборку сайта (workflow Web в Ravva/Axiom): «История версий» читает релизы при сборке.
-# Исключение: ручной Build с desktop_only. Только точный черновик, проверенный
-# тег исходников, все подписи и все платформы. Без Web, включая повторные запуски.
+# После подписанного desktop_only запускается только сухая проверка лендинга.
+# Ни Seal, ни прежний Publish без полного подписанного receipt не вызывают её.
+# Общий Web не запускается из Publish.
 # Build только ставит контрольную метку в заголовок черновика. Для публикации —
 # отдельный Publish: desktop_only, тот же тег, SHA, draft_id и receipt из Build.
 name: Publish
@@ -60,6 +60,12 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.signed_desktop.outputs.release_id }}
+      desktop_sha: ${{ steps.signed_desktop.outputs.desktop_sha }}
+      public_sha: ${{ steps.signed_desktop.outputs.public_sha }}
+      updater_sha: ${{ steps.signed_desktop.outputs.updater_sha }}
+      asset_sha: ${{ steps.signed_desktop.outputs.asset_sha }}
     steps:
       - name: Не допускать смешения режимов
         if: ${{ (!inputs.desktop_only && (inputs.source_sha || inputs.draft_id || inputs.receipt || inputs.seal_draft)) ||
@@ -82,6 +88,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Проверка всех обновлений без Web
+        id: signed_desktop
         if: inputs.desktop_only
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,7 +107,8 @@ jobs:
           bash .github/release-notes/compose.sh "$TAG" > notes.md
           sudo apt-get -qq update
           sudo apt-get -qq install -y minisign
-          checked=$(python3 releases-repo/scripts/check_desktop.py)
+          site_proof="$RUNNER_TEMP/axiom-verified-desktop-site-proof.json"
+          checked=$(AXIOM_SITE_RECEIPT_OUT="$site_proof" python3 releases-repo/scripts/check_desktop.py)
           [[ "$checked" =~ ^[0-9a-f]{64}$ ]]
           # PATCH без tag_name может сбросить имя тега черновика в untagged-*.
           # Не повторять PATCH при неопределённом ответе: сначала сверить тот же ID.
@@ -131,7 +139,14 @@ jobs:
             exit 0
           fi
           [ "$RECEIPT" = "$checked" ]
+          asset_sha=$(jq -er .asset_sha "$site_proof")
+          updater_sha=$(jq -er .updater_sha "$site_proof")
+          [[ "$asset_sha" =~ ^[0-9a-f]{64}$ && "$updater_sha" =~ ^[0-9a-f]{64}$ ]]
           update_desktop "Axiom $TAG" false -f make_latest=true
+          {
+            printf 'release_id=%s\ndesktop_sha=%s\npublic_sha=%s\n' "$DRAFT_ID" "$SOURCE_SHA" "$GITHUB_SHA"
+            printf 'updater_sha=%s\nasset_sha=%s\n' "$updater_sha" "$asset_sha"
+          } >> "$GITHUB_OUTPUT"
           echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
       - name: Проверка и публикация
         if: ${{ !inputs.desktop_only }}
@@ -212,11 +227,22 @@ jobs:
             echo "https://github.com/$REPO/releases/tag/$TAG"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Пересборка сайта после публикации: «История версий» читает релизы при сборке.
-  # Вызываем workflow напрямую, а не через gh workflow run: SOURCE_TOKEN не имеет
-  # права Actions в этом репозитории, и запуск через API отклонялся (HTTP 403).
-  site:
+  # Прямой вызов в том же репозитории. GitHub не создаёт новый release workflow
+  # от события, которое инициировал GITHUB_TOKEN.
+  site_dry_only:
     needs: publish
-    if: ${{ needs.publish.result == 'success' && !inputs.desktop_only && !inputs.source_sha }}
-    uses: ./.github/workflows/web.yml
-    secrets: inherit
+    if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.desktop_only && !inputs.seal_draft && github.ref == 'refs/heads/main' && needs.publish.outputs.asset_sha != '' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/site-only.yml
+    with:
+      sealed_publish: true
+      site_sha: ${{ needs.publish.outputs.desktop_sha }}
+      desktop_sha: ${{ needs.publish.outputs.desktop_sha }}
+      public_sha: ${{ needs.publish.outputs.public_sha }}
+      tag: ${{ inputs.tag }}
+      release_id: ${{ needs.publish.outputs.release_id }}
+      updater_sha: ${{ needs.publish.outputs.updater_sha }}
+      asset_sha: ${{ needs.publish.outputs.asset_sha }}
+    secrets:
+      SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
