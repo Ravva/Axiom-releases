@@ -134,6 +134,15 @@ def stamp(release, assets, source_sha, notes, sealing, receipt):
     return digest
 
 
+def site_receipt(tag, source_sha, public_sha, release_id, notes, assets):
+    # Portable canonical binding for public readback. The existing seal digest
+    # and its approval checks remain unchanged. All non-ASCII prose is hashed.
+    bound = ["axiom-site-verified-desktop-v2", tag, source_sha, public_sha, str(release_id),
+             hashlib.sha256(notes.encode("utf-8")).hexdigest(),
+             [[name, str(aid), str(length), digest] for name, (aid, length, digest) in sorted(assets.items())]]
+    return hashlib.sha256(json.dumps(bound, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 def main():
     tag = os.environ["TAG"]
     source = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
@@ -156,6 +165,16 @@ def main():
                        check=True, stdout=subprocess.DEVNULL)
         check_files(Path(work), before, tag, notes, source["plugins"]["updater"]["pubkey"])
         require(snapshot() == (before, digest), "Draft changed while checking signatures")
+        # Only a final approved desktop Publish should emit the website receipt.
+        out = os.environ.get("AXIOM_SITE_RECEIPT_OUT")
+        if out and os.environ.get("SEAL_DRAFT") != "true":
+            result = {
+                "asset_sha": site_receipt(tag, os.environ["SOURCE_SHA"], os.environ["GITHUB_SHA"],
+                                          int(os.environ["DRAFT_ID"]), notes, before),
+                "updater_sha": before["latest.json"][2].removeprefix("sha256:"),
+            }
+            with Path(out).open("x", encoding="ascii") as output:
+                json.dump(result, output, separators=(",", ":"))
     print(digest)
 
 

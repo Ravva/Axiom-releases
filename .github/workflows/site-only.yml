@@ -1,0 +1,143 @@
+name: Site only dry
+on:
+  workflow_call:
+    inputs:
+      sealed_publish: { type: boolean, required: true }
+      site_sha: { type: string, required: true }
+      desktop_sha: { type: string, required: true }
+      public_sha: { type: string, required: true }
+      tag: { type: string, required: true }
+      release_id: { type: string, required: true }
+      updater_sha: { type: string, required: true }
+      asset_sha: { type: string, required: true }
+    secrets:
+      SOURCE_TOKEN: { required: true }
+  workflow_dispatch:
+    inputs:
+      site_sha:
+        description: "Полный одобренный SHA текущей частной main, только сухая проверка"
+        type: string
+        required: true
+      desktop_sha:
+        description: "Проверенный SHA подписанного desktop-релиза"
+        type: string
+        required: true
+      public_sha:
+        description: "Публичный target SHA из утверждённого Publish"
+        type: string
+        required: true
+      tag:
+        description: "Подтверждённый публичный Latest, vX.Y.Z"
+        type: string
+        required: true
+      release_id:
+        description: "Точный ID уже опубликованного релиза"
+        type: string
+        required: true
+      updater_sha:
+        description: "SHA-256 проверенного latest.json"
+        type: string
+        required: true
+      asset_sha:
+        description: "SHA-256 описи всех 17 файлов из полного подписанного Publish"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Эта очередь касается только проверки. Будущий writer должен иметь отдельную
+# очередь И реальную блокировку для всех владельцев записи, включая ручной Web.
+concurrency:
+  group: axiom-public-site-dry-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CI: "1"
+  TZ: Europe/Moscow
+  ASTRO_TELEMETRY_DISABLED: "1"
+  AXIOM_TAG: ${{ inputs.tag }}
+  AXIOM_RELEASE_ID: ${{ inputs.release_id }}
+  AXIOM_SITE_SHA: ${{ inputs.site_sha }}
+  AXIOM_DESKTOP_SHA: ${{ inputs.desktop_sha }}
+  AXIOM_PUBLIC_SHA: ${{ inputs.public_sha }}
+  AXIOM_UPDATER_SHA: ${{ inputs.updater_sha }}
+  AXIOM_ASSET_SHA: ${{ inputs.asset_sha }}
+  AXIOM_SEALED_CALL: ${{ inputs.sealed_publish == true && 'true' || 'false' }}
+
+jobs:
+  verify_site:
+    if: ${{ github.repository == 'Ravva/Axiom-releases' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Проверить ограничения на фикстурах
+        run: |
+          set -euo pipefail
+          node --test scripts/site/site.test.mjs
+          python3 -m unittest discover -s scripts/site -p test_archive.py
+      - name: Сверка публичного Latest и всех 17 проверенных файлов
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node scripts/site/release.mjs "$RUNNER_TEMP/axiom-release-notes.json" "$RUNNER_TEMP/axiom-release-assets.json"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Ravva/Axiom
+          ref: refs/heads/main
+          fetch-depth: 0
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: axiom-source
+          persist-credentials: false
+      - name: Сверка происхождения исходников до выполнения их кода
+        run: node scripts/site/provenance.mjs . axiom-source
+      - name: Экспорт проверенного источника без .git и параметров доступа
+        run: |
+          set -euo pipefail
+          if git -C axiom-source config --local --name-only --get-regexp '^http\..*\.extraheader$'; then
+            echo "Checkout credentials were persisted; refuses build." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/axiom-static-source"
+          git -C axiom-source archive HEAD -- .biomeignore .gitattributes .gitignore biome.json bun.lock docs/PRD.md package.json postcss.config.js src-tauri/src/license/mod.rs src-tauri/tauri.conf.json src tailwind.config.ts tools/ds-lint.ts tsconfig.json tsconfig.node.json web/admin/package.json web/appwrite.config.json web/bun.lock web/bunfig.toml web/functions/package.json web/package.json web/packages web/site web/tsconfig.base.json web/tsconfig.json | tar -xf - -C "$RUNNER_TEMP/axiom-static-source"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: Зависимости по lock-файлам, без lifecycle scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/axiom-fetch-home"
+          cd "$RUNNER_TEMP/axiom-static-source"
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/axiom-fetch-home" CI=1 bun install --frozen-lockfile --ignore-scripts
+          cd web
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/axiom-fetch-home" CI=1 bun install --frozen-lockfile --ignore-scripts
+      - name: Проверить и собрать только сайт без сети и секретов
+        run: bash scripts/site/offline.sh build
+      - name: Проверить статический архив, не загружая его
+        run: python3 scripts/site/archive.py pack "$RUNNER_TEMP/axiom-static-source/web/site/dist" "$RUNNER_TEMP/site-artifact"
+      - name: Установить браузер для независимой проверки
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/axiom-browser"
+          cd "$RUNNER_TEMP/axiom-browser"
+          printf '{"private":true,"dependencies":{"playwright":"1.65.0"}}\n' > package.json
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/axiom-fetch-home" CI=1 bun install --ignore-scripts
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/axiom-fetch-home" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/axiom-browser-binaries" ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Проверить Hero, поиск и ссылки в обеих темах без сети
+        run: bash scripts/site/offline.sh preview
+      - name: Повторить проверку публичного Latest
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node scripts/site/release.mjs
+          printf 'Сухая проверка лендинга %s пройдена. Публикация сайта отключена.\n' "$AXIOM_TAG" >> "$GITHUB_STEP_SUMMARY"
