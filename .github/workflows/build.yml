@@ -359,6 +359,11 @@ jobs:
             src-tauri/target/**/release/bundle/msi/*.msi
           retention-days: 14
 
+      - name: Skip Finder styling for signed ARM DMG
+        if: ${{ steps.want.outputs.run && inputs.desktop_only && !inputs.dry && matrix.name == 'macos-arm' && env.DISPLAY_COMPANION_ARGS != '' }}
+        shell: bash
+        run: printf '%s\n' 'TAURI_BUNDLER_DMG_IGNORE_CI=false' >> "$GITHUB_ENV"
+
       - uses: tauri-apps/tauri-action@v0
         if: steps.want.outputs.run && !inputs.dry
         env:
