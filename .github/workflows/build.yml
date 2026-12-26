@@ -27,6 +27,10 @@ on:
         description: "Пробная сборка (артефакты, без релиза)"
         type: boolean
         default: false
+      display_companion:
+        description: "Dry build only: opt in to Display Companion feature (0.9.8+ source)"
+        type: boolean
+        default: false
       platforms:
         description: "Платформы"
         type: choice
@@ -58,6 +62,43 @@ env:
   PLATFORMS: ${{ inputs.platforms || 'all' }}
 
 jobs:
+  feature-guard:
+    runs-on: ubuntu-latest
+    outputs:
+      display_args: ${{ steps.feature.outputs.args }}
+    steps:
+      - name: Validate Display Companion build request
+        id: feature
+        env:
+          DRY: ${{ inputs.dry || false }}
+          DESKTOP_ONLY: ${{ inputs.desktop_only || false }}
+          DISPLAY_OPT_IN: ${{ inputs.display_companion || false }}
+        run: |
+          set -euo pipefail
+          args=''
+          versioned=false
+          supports=false
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            versioned=true
+            if [ "$(printf '%s\n' v0.9.8 "$TAG" | sort -V | tail -1)" = "$TAG" ]; then
+              supports=true
+            fi
+          fi
+          if [ "$DISPLAY_OPT_IN" = true ]; then
+            [[ "$DRY" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            # Reject historical/noncanonical version tags; a source SHA or branch is verified after checkout.
+            if [[ "$TAG" =~ ^v[0-9] ]]; then
+              [[ "$versioned" == true && "$supports" == true ]]
+            fi
+            args='--features display-companion-preview'
+          fi
+          # Actual 0.9.8+ release tags require the sealed desktop-only workflow;
+          # future combined Web/desktop releases need an explicit policy update.
+          if [ "$supports" = true ] && [ "$DRY" != true ]; then
+            [[ "$DESKTOP_ONLY" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            args='--features display-companion-preview'
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
   # Черновик релиза создаётся здесь — один раз, до сборок. Раньше черновик создавал
   # tauri-action в каждом платформенном job: четыре job'а стартовали одновременно,
   # каждый искал черновик по тегу, не находил и создавал свой. Файлы разъезжались
@@ -110,6 +151,9 @@ jobs:
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   notes:
+    needs: feature-guard
+    env:
+      DISPLAY_COMPANION_ARGS: ${{ needs.feature-guard.outputs.display_args }}
     if: ${{ !inputs.dry || inputs.desktop_only || inputs.source_sha }}
     runs-on: ubuntu-latest
     outputs:
@@ -158,6 +202,10 @@ jobs:
           values += [p["version"] for p in tomllib.loads(Path("src-tauri/Cargo.lock").read_text())["package"] if p["name"] in ("axiom-app", "solver-engine")]
           if values != [version] * 6:
               raise SystemExit("Версии исходников не совпадают с тегом")
+          if os.environ["DISPLAY_COMPANION_ARGS"]:
+              features = tomllib.loads(Path("src-tauri/Cargo.toml").read_text()).get("features", {})
+              if "display-companion-preview" not in features:
+                  raise SystemExit("Required Display Companion feature is missing")
           PY
       - name: Список изменений
         id: notes
@@ -172,7 +220,9 @@ jobs:
   # В пробной сборке проверки не нужны — она только для установщиков.
   checks:
     if: ${{ !inputs.dry }}
-    needs: notes
+    needs: [feature-guard, notes]
+    env:
+      DISPLAY_COMPANION_ARGS: ${{ needs.feature-guard.outputs.display_args }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -202,10 +252,12 @@ jobs:
           key: checks
       - name: Тесты Rust
         working-directory: src-tauri
-        run: cargo test --release --lib
+        run: cargo test --release --lib ${{ env.DISPLAY_COMPANION_ARGS }}
 
   build:
-    needs: [checks, notes, draft]
+    needs: [feature-guard, checks, notes, draft]
+    env:
+      DISPLAY_COMPANION_ARGS: ${{ needs.feature-guard.outputs.display_args }}
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     strategy:
       fail-fast: false
@@ -248,6 +300,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: steps.want.outputs.run
 
+      - name: Verify opted-in source supports Display Companion
+        if: ${{ steps.want.outputs.run && env.DISPLAY_COMPANION_ARGS != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun -e 'const {version} = await Bun.file("package.json").json(); if (typeof version !== "string" || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version) || !Bun.semver.satisfies(version, ">=0.9.8")) throw new Error("Display Companion requires stable source version 0.9.8+")'
+          grep -Eq '^display-companion-preview[[:space:]]*=' src-tauri/Cargo.toml
+
       - uses: dtolnay/rust-toolchain@stable
         if: steps.want.outputs.run
         with:
@@ -287,7 +347,7 @@ jobs:
       - name: Пробная сборка
         if: steps.want.outputs.run && inputs.dry
         shell: bash
-        run: bunx tauri build ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: bunx tauri build ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${{ env.DISPLAY_COMPANION_ARGS }}
 
       - uses: actions/upload-artifact@v4
         if: steps.want.outputs.run && inputs.dry
@@ -317,17 +377,18 @@ jobs:
           # Общая запись windows-x86_64 в latest.json — установщик NSIS (без прав администратора).
           updaterJsonPreferNsis: true
           tauriScript: bunx tauri
-          args: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+          args: ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${{ env.DISPLAY_COMPANION_ARGS }}
 
   # Linux — в контейнере ROSA 2021.1 (база МОС 12, glibc 2.33): собранное на Ubuntu 22.04
   # (glibc 2.35) на МОС 12 не запускается («GLIBC_2.34 not found»), это работает и там,
   # и на новых дистрибутивах.
   linux:
-    needs: [checks, notes, draft]
+    needs: [feature-guard, checks, notes, draft]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && contains(fromJSON('["all","linux"]'), inputs.platforms || 'all') }}
     runs-on: ubuntu-latest
     container: rosalab/rosa2021.1
     env:
+      DISPLAY_COMPANION_ARGS: ${{ needs.feature-guard.outputs.display_args }}
       # linuxdeploy (сборка AppImage) сам AppImage, а FUSE в контейнере нет.
       APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
@@ -345,6 +406,14 @@ jobs:
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@v2
+
+      - name: Verify opted-in source supports Display Companion
+        if: ${{ env.DISPLAY_COMPANION_ARGS != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun -e 'const {version} = await Bun.file("package.json").json(); if (typeof version !== "string" || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version) || !Bun.semver.satisfies(version, ">=0.9.8")) throw new Error("Display Companion requires stable source version 0.9.8+")'
+          grep -Eq '^display-companion-preview[[:space:]]*=' src-tauri/Cargo.toml
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -379,7 +448,7 @@ jobs:
       - name: Пробная сборка
         if: inputs.dry
         run: |
-          bunx tauri build --bundles appimage,deb,rpm
+          bunx tauri build --bundles appimage,deb,rpm ${{ env.DISPLAY_COMPANION_ARGS }}
           echo "Нужна glibc не новее: $(objdump -T src-tauri/target/release/axiom-app | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
 
       - uses: actions/upload-artifact@v4
@@ -410,7 +479,7 @@ jobs:
           updaterJsonPreferNsis: true
           tauriScript: bunx tauri
           # Linux: AppImage с зависимостями для МОС 12 (сборка в ROSA 2021.1), .deb; .rpm требует МОС 13 и новее.
-          args: --bundles appimage,deb,rpm
+          args: --bundles appimage,deb,rpm ${{ env.DISPLAY_COMPANION_ARGS }}
 
   # latest.json для автообновления. Раньше его генерировал tauri-action в каждом
   # платформенном job: четыре платформы параллельно писали и удаляли один файл
